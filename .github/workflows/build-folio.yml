@@ -1,0 +1,148 @@
+name: Build Folio
+
+on:
+  push:
+    paths:
+      - 'Folio-source.zip'
+      - '.github/workflows/build-folio.yml'
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform
+        type: choice
+        required: true
+        default: both
+        options: [both, android, ios]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Folio / ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platform == 'android' && '["android"]' || inputs.platform == 'ios' && '["ios"]' || '["android","ios"]') }}
+    runs-on: ${{ matrix.platform == 'ios' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Extract Folio-source.zip
+        run: |
+          set -euo pipefail
+          test -f Folio-source.zip || { echo "::error::Upload Folio-source.zip to the repository root."; exit 1; }
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          import os
+          dest = Path(os.environ["RUNNER_TEMP"]) / "folio"
+          dest.mkdir()
+          with ZipFile("Folio-source.zip") as archive:
+              for entry in archive.infolist():
+                  if not (dest / entry.filename).resolve().is_relative_to(dest):
+                      raise ValueError("Invalid ZIP path")
+              archive.extractall(dest)
+          for file in ["package-lock.json", "www/index.html", "android/gradlew", "ios/App/App.xcodeproj/project.pbxproj"]:
+              if not (dest / file).is_file():
+                  raise FileNotFoundError("Missing " + file + ". ZIP the project contents, without a parent folder.")
+          PY
+          echo "PROJECT=$RUNNER_TEMP/folio" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install pinned packages and sync native project
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT"
+          npm ci --no-audit --no-fund
+          npm test
+          npx --no-install cap sync "$PLATFORM"
+
+      - uses: actions/setup-java@v5
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Compile Android release
+        if: matrix.platform == 'android'
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "build-tools;34.0.0"
+          cd "$PROJECT/android"
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleRelease --stacktrace
+
+      - name: Sign and verify APK
+        if: matrix.platform == 'android'
+        env:
+          KEYSTORE_B64: ${{ secrets.FOLIO_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.FOLIO_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FOLIO_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FOLIO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/folio-signing.jks"
+          trap 'rm -f "$key"' EXIT
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$key"
+            : "${STORE_PASSWORD:?Set FOLIO_STORE_PASSWORD}" "${KEY_ALIAS:?Set FOLIO_KEY_ALIAS}"
+            export KEY_PASSWORD="${KEY_PASSWORD:-$STORE_PASSWORD}"
+          elif [[ -n "$KEY_ALIAS$STORE_PASSWORD$KEY_PASSWORD" ]]; then
+            echo "::error::Missing FOLIO_KEYSTORE_BASE64"; exit 1
+          else
+            echo "::warning::Using a temporary test key. For in-place updates configure a permanent key before first install."
+            export STORE_PASSWORD="$(openssl rand -hex 24)"
+            export KEY_PASSWORD="$STORE_PASSWORD"
+            KEY_ALIAS=folio
+            keytool -genkeypair -noprompt -keystore "$key" -storetype JKS -alias "$KEY_ALIAS" \
+              -storepass:env STORE_PASSWORD -keypass:env KEY_PASSWORD -keyalg RSA -keysize 3072 \
+              -validity 10000 -dname 'CN=Folio Test'
+          fi
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk="$PROJECT/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          "$tools/zipalign" -f -p 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$RUNNER_TEMP/Folio.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose "$RUNNER_TEMP/Folio.apk"
+          unzip -tq "$RUNNER_TEMP/Folio.apk" 'assets/public/index.html' 'assets/public/native.js'
+
+      - name: Compile unsigned iOS device app
+        if: matrix.platform == 'ios'
+        run: |
+          set -euo pipefail
+          cd "$PROJECT/ios/App"
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/Derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
+          app="$RUNNER_TEMP/Derived/Build/Products/Release-iphoneos/App.app"
+          test -f "$app/public/index.html"
+          test -f "$app/public/native.js"
+          cd "$RUNNER_TEMP"
+          mkdir Payload
+          ditto "$app" Payload/App.app
+          ditto -c -k --keepParent Payload Folio-unsigned.ipa
+          unzip -tq Folio-unsigned.ipa
+
+      - name: Upload app file
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/${{ matrix.platform == 'ios' && 'Folio-unsigned.ipa' || 'Folio.apk' }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
